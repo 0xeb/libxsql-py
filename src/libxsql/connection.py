@@ -26,6 +26,7 @@ import anyio
 import apsw
 from anyio.lowlevel import current_token as current_event_loop_token
 
+from ._statement_sql import collect_safe_prepared_statement
 from .errors import (
     ClosedError,
     ConfigurationError,
@@ -37,6 +38,13 @@ from .errors import (
     RegistrationError,
     ThreadingError,
     UnsupportedRuntimeError,
+)
+from .statement_inspection import (
+    StatementInspection,
+    StatementInspectionOptions,
+    _finalize_inspection,
+    _preflight_sql_limits,
+    _StatementInspectionCapture,
 )
 from .types import Bindings, ColumnDescription, QueryResult, SQLiteRow, SQLiteValue
 
@@ -301,6 +309,116 @@ def _check_callback_reentrancy(connection: object) -> None:
         raise ReentrancyError(message)
 
 
+def _inspection_interrupt_error(cancellation: _CancellationState) -> str:
+    if cancellation.failure is not None:
+        return f"cancellation predicate raised: {cancellation.failure}"
+    return (
+        "Statement inspection timed out"
+        if cancellation.timed_out
+        else "Statement inspection cancelled"
+    )
+
+
+def _prepare_inspection_statement(
+    sql: str,
+    cancellation: _CancellationState,
+) -> str | StatementInspection:
+    if cancellation.check():
+        return StatementInspection(error=_inspection_interrupt_error(cancellation))
+    try:
+        return collect_safe_prepared_statement(sql, interrupted=cancellation.check)
+    except ValueError as exc:
+        err = _inspection_interrupt_error(cancellation) if cancellation.check() else str(exc)
+        return StatementInspection(error=err)
+
+
+def _validate_module_registration(name: str, module: object) -> None:
+    if not name or "\x00" in name:
+        raise RegistrationError("SQLite module name must be nonempty and NUL-free")
+    if module is None or not callable(getattr(module, "Connect", None)):
+        raise RegistrationError("SQLite module requires a callable Connect method")
+
+
+def _make_tracked_sqlite_module(
+    name: str,
+    module: Any,
+    authorizer: _RegistrationAuthorizer,
+) -> Any:
+    """Wrap a custom APSW module so connected/destroyed tables track write caps."""
+
+    class _TrackedModule:
+        def _wrap_table(
+            self,
+            schema_name: str,
+            table_name: str,
+            schema_sql: str,
+            table_obj: object,
+        ) -> tuple[str, object]:
+            class _TrackedTable:
+                def __init__(self) -> None:
+                    self._schema = schema_name
+                    self._table = table_name
+
+                def __getattr__(self, attr: str) -> object:
+                    return getattr(table_obj, attr)
+
+                def Rename(self, newname: str) -> None:  # noqa: N802 - APSW protocol name
+                    rename = getattr(table_obj, "Rename", None)
+                    if callable(rename):
+                        rename(newname)
+                    authorizer.rename_custom_table(self._schema, self._table, newname, self)
+                    self._table = newname
+
+                def Destroy(self) -> None:  # noqa: N802 - APSW protocol name
+                    destroy = getattr(table_obj, "Destroy", None)
+                    if callable(destroy):
+                        destroy()
+                    authorizer.destroy_custom_table(self._schema, self._table, self)
+
+            tracked = _TrackedTable()
+            authorizer.connect_custom_table(name, schema_name, table_name, tracked)
+            return schema_sql, tracked
+
+        def Create(  # noqa: N802 - APSW protocol name
+            self,
+            db: apsw.Connection,
+            modulename: str,
+            dbname: str,
+            tablename: str,
+            *args: object,
+        ) -> tuple[str, object]:
+            create_fn = getattr(module, "Create", None)
+            fn = create_fn if callable(create_fn) else module.Connect
+            schema_sql, table_obj = cast(
+                "tuple[object, object]",
+                fn(db, modulename, dbname, tablename, *args),
+            )
+            return self._wrap_table(dbname, tablename, str(schema_sql), table_obj)
+
+        def Connect(  # noqa: N802 - APSW protocol name
+            self,
+            db: apsw.Connection,
+            modulename: str,
+            dbname: str,
+            tablename: str,
+            *args: object,
+        ) -> tuple[str, object]:
+            schema_sql, table_obj = cast(
+                "tuple[object, object]",
+                module.Connect(db, modulename, dbname, tablename, *args),
+            )
+            return self._wrap_table(dbname, tablename, str(schema_sql), table_obj)
+
+    return _TrackedModule()
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomModuleCaps:
+    insertable: bool
+    deletable: bool
+    writable_columns: frozenset[str]
+
+
 class _RegistrationAuthorizer:
     """Compose an existing authorizer with live virtual-table write capabilities."""
 
@@ -312,8 +430,63 @@ class _RegistrationAuthorizer:
         self.registrations = registrations
         self.previous = previous
         self._drop_target: tuple[str, str] | None = None
+        self._inspection: _StatementInspectionCapture | None = None
+        self._custom_modules: dict[str, _CustomModuleCaps] = {}
+        self._custom_tables: dict[
+            tuple[str, str],
+            tuple[_CustomModuleCaps, weakref.ref[object]],
+        ] = {}
 
-    def __call__(
+    def record_custom_module(self, module_name: str, caps: _CustomModuleCaps) -> None:
+        """Record write capabilities for a custom APSW module."""
+        self._custom_modules[module_name.casefold()] = caps
+
+    def connect_custom_table(
+        self,
+        module_name: str,
+        schema: str,
+        table: str,
+        owner: object,
+    ) -> None:
+        """Bind a connected custom module table to its recorded write capabilities."""
+        caps = self._custom_modules[module_name.casefold()]
+        self._custom_tables[(schema.casefold(), table.casefold())] = (caps, weakref.ref(owner))
+
+    def rename_custom_table(
+        self,
+        schema: str,
+        old_table: str,
+        new_table: str,
+        owner: object,
+    ) -> None:
+        """Move write capabilities after a virtual table rename succeeds."""
+        old_key = (schema.casefold(), old_table.casefold())
+        new_key = (schema.casefold(), new_table.casefold())
+        entry = self._custom_tables.get(old_key)
+        if entry is not None and entry[1]() is owner:
+            del self._custom_tables[old_key]
+            self._custom_tables[new_key] = entry
+
+    def destroy_custom_table(self, schema: str, table: str, owner: object) -> None:
+        """Retire a destroyed custom module table."""
+        key = (schema.casefold(), table.casefold())
+        entry = self._custom_tables.get(key)
+        if entry is not None and entry[1]() is owner:
+            del self._custom_tables[key]
+
+    def _custom_table_caps(self, target: tuple[str, str] | None) -> _CustomModuleCaps | None:
+        if target is None:
+            return None
+        entry = self._custom_tables.get(target)
+        if entry is None:
+            return None
+        caps, owner_ref = entry
+        if owner_ref() is None:
+            self._custom_tables.pop(target, None)
+            return None
+        return caps
+
+    def __call__(  # noqa: PLR0911 - ordered authorizer checks
         self,
         action: int,
         parameter_one: str | None,
@@ -322,6 +495,10 @@ class _RegistrationAuthorizer:
         source: str | None,
     ) -> int:
         """Authorize one SQLite prepare operation."""
+        if self._inspection is not None:
+            rc = self._inspection.authorize(action, parameter_one, parameter_two, database, source)
+            if rc != apsw.SQLITE_OK:
+                return rc
         if self.previous is not None:
             previous_result = self.previous(
                 action,
@@ -336,17 +513,53 @@ class _RegistrationAuthorizer:
 
         registration = self._find_registration(parameter_one, database)
         target = self._target(parameter_one, database)
-        if action == apsw.SQLITE_DROP_VTABLE:
-            self._drop_target = target if registration is not None else None
+        custom_caps = self._custom_table_caps(target)
+        if action in {apsw.SQLITE_DROP_VTABLE, apsw.SQLITE_DROP_TABLE}:
+            self._drop_target = (
+                target if (registration is not None or custom_caps is not None) else None
+            )
             return apsw.SQLITE_OK
         if action == apsw.SQLITE_DELETE and target == self._drop_target:
             self._drop_target = None
             return apsw.SQLITE_OK
         self._drop_target = None
 
-        if registration is None:
+        if registration is not None:
+            return self._authorize_write(registration, action, parameter_two)
+        if custom_caps is not None and parameter_one is not None:
+            return self._authorize_custom_write(custom_caps, parameter_one, action, parameter_two)
+        return apsw.SQLITE_OK
+
+    @staticmethod
+    def _authorize_custom_write(
+        caps: _CustomModuleCaps,
+        table_name: str,
+        action: int,
+        column_name: str | None,
+    ) -> int:
+        if action == apsw.SQLITE_INSERT:
+            allowed = caps.insertable
+        elif action == apsw.SQLITE_DELETE:
+            allowed = caps.deletable
+        elif action == apsw.SQLITE_UPDATE:
+            allowed = column_name is not None and column_name.casefold() in caps.writable_columns
+        else:
             return apsw.SQLITE_OK
-        return self._authorize_write(registration, action, parameter_two)
+        if allowed:
+            return apsw.SQLITE_OK
+        operation = {
+            apsw.SQLITE_INSERT: "INSERT",
+            apsw.SQLITE_DELETE: "DELETE",
+            apsw.SQLITE_UPDATE: "UPDATE",
+        }[action]
+        if action == apsw.SQLITE_UPDATE and column_name is not None:
+            message = (
+                f"column {column_name!r} in table {table_name!r} "
+                f"is read-only and does not support {operation}"
+            )
+        else:
+            message = f"table {table_name!r} is read-only and does not support {operation}"
+        raise ReadOnlyError(message)
 
     @staticmethod
     def _authorize_write(
@@ -1150,6 +1363,128 @@ class Connection:
         from .vtable import vtab_write_count
 
         return vtab_write_count(self._raw)
+
+    def note_vtab_write(self, *, counts_as_write: bool = True) -> None:
+        """Increment this connection's virtual-table write counter for custom modules."""
+        if self._closed:
+            return
+        from .vtable import note_vtab_write
+
+        note_vtab_write(self._raw, counts_as_write=counts_as_write)
+
+    def register_sqlite_module(
+        self,
+        name: str,
+        module: object,
+        *,
+        insertable: bool = False,
+        deletable: bool = False,
+        writable_columns: Iterable[str] = (),
+    ) -> None:
+        """Register a custom APSW virtual-table module with write-surface gates.
+
+        Args:
+            name: Non-empty SQLite module name.
+            module: APSW virtual-table module implementing ``Connect`` (and
+                optionally ``Create``).
+            insertable: Whether ``INSERT`` is permitted by the write authorizer.
+            deletable: Whether ``DELETE`` is permitted by the write authorizer.
+            writable_columns: Column names permitted in ``UPDATE``.
+        """
+        self._check()
+        _validate_module_registration(name, module)
+        authorizer = cast("_RegistrationAuthorizer", self._registration_authorizer)
+        caps = _CustomModuleCaps(
+            insertable=bool(insertable),
+            deletable=bool(deletable),
+            writable_columns=frozenset(col.casefold() for col in writable_columns),
+        )
+        self._raw.create_module(name, _make_tracked_sqlite_module(name, module, authorizer))
+        authorizer.record_custom_module(name, caps)
+
+    def inspect_statement(
+        self,
+        sql: str,
+        options: StatementInspectionOptions | None = None,
+    ) -> StatementInspection:
+        """Prepare and finalize one SQL statement without stepping it.
+
+        Returns a bounded authorizer trace of resolved table reads/writes,
+        functions, and schema/control actions while keeping the installed write
+        authorizer intact. Only ``complete == True`` is a proof.
+        """
+        opts = options or StatementInspectionOptions()
+        if self._closed:
+            return StatementInspection(error="Database not open")
+        _check_callback_reentrancy(self)
+        self._check_thread()
+        if limit_error := _preflight_sql_limits(sql, opts):
+            return StatementInspection(error=limit_error)
+
+        self._interrupt_event.clear()
+        deadline = time.perf_counter() + opts.timeout_ms / 1_000 if opts.timeout_ms > 0 else None
+        cancellation = _CancellationState(
+            deadline=deadline,
+            should_cancel=opts.should_cancel,
+            interrupt_event=self._interrupt_event,
+        )
+        prepared = _prepare_inspection_statement(sql, cancellation)
+        if isinstance(prepared, StatementInspection):
+            return prepared
+        statement_sql = prepared
+
+        authorizer = cast("_RegistrationAuthorizer", self._registration_authorizer)
+        if authorizer._inspection is not None:
+            return StatementInspection(error="Nested statement inspection is not supported")
+
+        capture = _StatementInspectionCapture(opts)
+        previous_drop = authorizer._drop_target
+        previous_state = self._active_interruption_state
+        authorizer._drop_target = None
+        authorizer._inspection = capture
+        self._active_interruption_state = cancellation
+        readonly_state = [False]
+        prepared_count = [0]
+        prepare_error: str | None = None
+        cursor = self._raw.cursor()
+        try:
+            try:
+
+                def on_exec_trace(
+                    cur: apsw.Cursor,
+                    _stmt_sql: str,
+                    _bindings: object,
+                ) -> bool:
+                    prepared_count[0] += 1
+                    readonly_state[0] = bool(cur.is_readonly)
+                    return False
+
+                cursor.set_exec_trace(on_exec_trace)
+                with _interruption_scope(cancellation.check):
+                    try:
+                        cursor.execute(statement_sql, can_cache=False)
+                    except apsw.ExecTraceAbort:
+                        pass
+                    except apsw.BindingsError:
+                        prepared_count[0] += 1
+                        readonly_state[0] = bool(cursor.is_readonly)
+                    except Exception as exc:
+                        prepare_error = str(exc)
+            finally:
+                cursor.close(force=True)
+        finally:
+            authorizer._inspection = None
+            authorizer._drop_target = previous_drop
+            self._active_interruption_state = previous_state
+
+        cancelled_err = _inspection_interrupt_error(cancellation) if cancellation.check() else None
+        return _finalize_inspection(
+            capture=capture,
+            readonly=readonly_state[0],
+            prepared_count=prepared_count[0],
+            prepare_error=prepare_error,
+            cancelled_error=cancelled_err,
+        )
 
     @property
     def in_transaction(self) -> bool:
@@ -2389,6 +2724,135 @@ class AsyncConnection:
         )
         self._registrations.append(registration)
         return registration
+
+    async def register_sqlite_module(
+        self,
+        name: str,
+        module: object,
+        *,
+        insertable: bool = False,
+        deletable: bool = False,
+        writable_columns: Iterable[str] = (),
+    ) -> None:
+        """Register a custom APSW virtual-table module asynchronously."""
+        self._check()
+        _validate_module_registration(name, module)
+        await self._install_registration_authorizer()
+        authorizer = cast("_RegistrationAuthorizer", self._registration_authorizer)
+        caps = _CustomModuleCaps(
+            insertable=bool(insertable),
+            deletable=bool(deletable),
+            writable_columns=frozenset(col.casefold() for col in writable_columns),
+        )
+        await self._raw.create_module(name, _make_tracked_sqlite_module(name, module, authorizer))
+        authorizer.record_custom_module(name, caps)
+
+    async def inspect_statement(  # noqa: PLR0915 - serialized async inspection
+        self,
+        sql: str,
+        options: StatementInspectionOptions | None = None,
+    ) -> StatementInspection:
+        """Asynchronously prepare and finalize one statement without stepping it."""
+        opts = options or StatementInspectionOptions()
+        if self._closed:
+            return StatementInspection(error="Database not open")
+        self._check()
+        if limit_error := _preflight_sql_limits(sql, opts):
+            return StatementInspection(error=limit_error)
+
+        await self._install_registration_authorizer()
+        authorizer = cast("_RegistrationAuthorizer", self._registration_authorizer)
+        progress_id = object()
+        async with self._operation_lock:
+            self._interrupt_event.clear()
+            deadline = (
+                time.perf_counter() + opts.timeout_ms / 1_000 if opts.timeout_ms > 0 else None
+            )
+            aio_deadline = (
+                anyio.current_time() + opts.timeout_ms / 1_000 if opts.timeout_ms > 0 else None
+            )
+            cancellation = _CancellationState(
+                deadline=deadline,
+                should_cancel=opts.should_cancel,
+                interrupt_event=self._interrupt_event,
+            )
+            prepared = _prepare_inspection_statement(sql, cancellation)
+            if isinstance(prepared, StatementInspection):
+                return prepared
+            statement_sql = prepared
+
+            if authorizer._inspection is not None:
+                return StatementInspection(error="Nested statement inspection is not supported")
+
+            capture = _StatementInspectionCapture(opts)
+            previous_drop = authorizer._drop_target
+            previous_state = self._active_interruption_state
+            authorizer._drop_target = None
+            authorizer._inspection = capture
+            self._active_interruption_state = cancellation
+            readonly_state = [False]
+            prepared_count = [0]
+            prepare_error: str | None = None
+            try:
+                await self._raw.set_progress_handler(cancellation.progress, 1_000, id=progress_id)
+                cursor = self._raw.cursor()
+                try:
+
+                    def on_exec_trace(
+                        cur: apsw.Cursor,
+                        _stmt_sql: str,
+                        _bindings: object,
+                    ) -> bool:
+                        prepared_count[0] += 1
+                        readonly_state[0] = bool(cur.is_readonly)
+                        return False
+
+                    cursor.set_exec_trace(on_exec_trace)
+                    with _interruption_scope(cancellation.check):
+                        try:
+                            if aio_deadline is None:
+                                await cursor.execute(statement_sql, can_cache=False)
+                            else:
+                                from apsw import aio
+
+                                token = aio.deadline.set(aio_deadline)
+                                try:
+                                    await cursor.execute(statement_sql, can_cache=False)
+                                finally:
+                                    aio.deadline.reset(token)
+                        except apsw.ExecTraceAbort:
+                            pass
+                        except apsw.BindingsError:
+                            prepared_count[0] += 1
+                            readonly_state[0] = bool(cursor.is_readonly)
+                        except Exception as exc:
+                            prepare_error = str(exc)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await cursor.aclose(force=True)
+            finally:
+                authorizer._inspection = None
+                authorizer._drop_target = previous_drop
+                self._active_interruption_state = previous_state
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await self._raw.set_progress_handler(None, id=progress_id)
+
+        cancelled_err = _inspection_interrupt_error(cancellation) if cancellation.check() else None
+        return _finalize_inspection(
+            capture=capture,
+            readonly=readonly_state[0],
+            prepared_count=prepared_count[0],
+            prepare_error=prepare_error,
+            cancelled_error=cancelled_err,
+        )
+
+    def note_vtab_write(self, *, counts_as_write: bool = True) -> None:
+        """Increment this connection's virtual-table write counter for custom modules."""
+        if self._closed:
+            return
+        from .vtable import note_vtab_write
+
+        note_vtab_write(self._raw, counts_as_write=counts_as_write)
 
     def invalidate_cached_tables(self) -> None:
         """Invalidate every table registered on this connection, as a write would.

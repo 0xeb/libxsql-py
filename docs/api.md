@@ -80,7 +80,8 @@ immutable definition that can be registered more than once.
 
 Generator builders can push down more than equality. `.filter_like_text()`
 claims a `LIKE` or `GLOB` whose pattern starts with a literal prefix (a leading
-`%`, `_`, or `\` falls back to the scan), and SQLite re-checks every row.
+`%`, `_`, or `\` for `LIKE`, or `*`, `?`, or `[` for `GLOB`, falls back to the
+scan), and SQLite re-checks every row.
 `.constraint_filter_projection()`, `.filter_eq_projection()`, and
 `.parametric_filter_projection()` also pass the factory the query's
 `Projection`, so it can skip computing columns nobody selected.

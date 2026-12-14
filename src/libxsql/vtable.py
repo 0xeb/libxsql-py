@@ -170,6 +170,7 @@ _CACHE_FILTER_OPS: Final = frozenset(
 )
 # A LIKE/GLOB pattern starting with one of these gives a filter nothing to seek on.
 _LIKE_UNUSABLE_LEADS: Final = frozenset("%_\\")
+_GLOB_UNUSABLE_LEADS: Final = frozenset("*?[")
 _PATTERN_OPS: Final = frozenset({ConstraintOp.LIKE, ConstraintOp.GLOB})
 
 
@@ -3201,6 +3202,12 @@ def vtab_write_count(connection: apsw.Connection) -> int:
     return 0 if counter is None else counter.value
 
 
+def note_vtab_write(connection: apsw.Connection, *, counts_as_write: bool = True) -> None:
+    """Record one virtual-table write on ``connection`` when ``counts_as_write`` is true."""
+    if counts_as_write:
+        _connection_write_counter(connection).value += 1
+
+
 def _untrack_connection_state(state: _RegistrationState[object]) -> None:
     with _CONNECTION_STATES_LOCK:
         for connection, states in tuple(_CONNECTION_STATES.items()):
@@ -3801,7 +3808,13 @@ def _like_constraint_has_usable_prefix(info: apsw.IndexInfo, source_index: int) 
     if rhs is None:
         return True
     text = _sqlite_text(_normalize_sqlite_value(rhs))
-    return bool(text) and text[0] not in _LIKE_UNUSABLE_LEADS
+    if not text:
+        return False
+    op = info.get_aConstraint_op(source_index)
+    unusable = (
+        _GLOB_UNUSABLE_LEADS if op == apsw.SQLITE_INDEX_CONSTRAINT_GLOB else _LIKE_UNUSABLE_LEADS
+    )
+    return text[0] not in unusable
 
 
 def _cache_filter_matches(

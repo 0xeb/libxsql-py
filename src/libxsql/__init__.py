@@ -10,6 +10,14 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
+from . import prepared_statement as experimental
+from .bound_query import (
+    BOUND_QUERY_PROTOCOL,
+    BoundQueryRequestOptions,
+    decode_query_parameters,
+    encode_query_parameters,
+    make_bound_query_request,
+)
 from .capabilities import SqlCapability, define_sql_capabilities
 from .connection import (
     AsyncConnection,
@@ -60,6 +68,15 @@ from .graph import (
     natural_loops,
     strongly_connected_components,
     topological_order,
+)
+from .prepared_statement import (
+    FrozenStatementExtensions,
+    PreparedOpaqueWriter,
+    PreparedOuterOutcome,
+    PreparedSlotState,
+    PreparedStatementFrame,
+    PreparedStatus,
+    adopt_frozen_extensions,
 )
 from .runtime import (
     MAX_QUEUE_LIMIT,
@@ -112,9 +129,27 @@ from .script import (
     stream_database_script_ndjson_async,
     stream_script_result_json,
 )
+from .statement_extensions import (
+    STATEMENT_EXTENSIONS_MAX_BYTES,
+    STATEMENT_EXTENSIONS_MAX_DEPTH,
+    STATEMENT_EXTENSIONS_MAX_NAMESPACES,
+    STATEMENT_EXTENSIONS_MAX_NODES,
+    StatementExtensions,
+)
+from .statement_inspection import (
+    StatementAccess,
+    StatementAccessKind,
+    StatementAccessPolicy,
+    StatementInspection,
+    StatementInspectionOptions,
+    StatementTablePermission,
+)
 from .thinclient import (
     AsyncHttpQueryServer,
     AsyncThinClient,
+    BufferedHttpResponse,
+    BufferedResponseRecovery,
+    BufferedResponseRecoveryFactory,
     ClientConfig,
     HttpQueryApp,
     HttpQueryConfig,
@@ -181,13 +216,18 @@ from .vtable import (
 try:
     __version__ = version("libxsql")
 except PackageNotFoundError:
-    __version__ = "0.0.3"
+    __version__ = "0.0.4"
 
 
 __all__ = [
+    "BOUND_QUERY_PROTOCOL",
     "MAX_QUEUE_LIMIT",
     "MAX_TIMEOUT_MS",
     "NO_NODE",
+    "STATEMENT_EXTENSIONS_MAX_BYTES",
+    "STATEMENT_EXTENSIONS_MAX_DEPTH",
+    "STATEMENT_EXTENSIONS_MAX_NAMESPACES",
+    "STATEMENT_EXTENSIONS_MAX_NODES",
     "AggregateFactory",
     "AsyncConnection",
     "AsyncCursor",
@@ -197,6 +237,10 @@ __all__ = [
     "AsyncTransaction",
     "Bindings",
     "BlobConcat",
+    "BoundQueryRequestOptions",
+    "BufferedHttpResponse",
+    "BufferedResponseRecovery",
+    "BufferedResponseRecoveryFactory",
     "CachedTableBuilder",
     "CachedTableBuilderStart",
     "ClientConfig",
@@ -216,6 +260,7 @@ __all__ = [
     "ExportOptions",
     "Filter",
     "FilterContext",
+    "FrozenStatementExtensions",
     "FullScanError",
     "FunctionContext",
     "GeneratorContext",
@@ -234,6 +279,11 @@ __all__ = [
     "OrderTerm",
     "PartialQueryError",
     "PartialUpdateError",
+    "PreparedOpaqueWriter",
+    "PreparedOuterOutcome",
+    "PreparedSlotState",
+    "PreparedStatementFrame",
+    "PreparedStatus",
     "Projection",
     "ProtocolError",
     "QueryCancelledError",
@@ -260,7 +310,14 @@ __all__ = [
     "ScriptResult",
     "ScriptStatementResult",
     "SqlCapability",
+    "StatementAccess",
+    "StatementAccessKind",
+    "StatementAccessPolicy",
+    "StatementExtensions",
+    "StatementInspection",
+    "StatementInspectionOptions",
     "StatementResult",
+    "StatementTablePermission",
     "StreamWriteCoalescer",
     "TableBuilder",
     "TableDefinition",
@@ -274,18 +331,22 @@ __all__ = [
     "U64Span",
     "UnsupportedRuntimeError",
     "__version__",
+    "adopt_frozen_extensions",
     "aggregate",
     "cached_table",
     "callback_interrupted",
     "collect_statements",
     "connect",
     "connect_async",
+    "decode_query_parameters",
     "define_runtime_settings_table",
     "define_sql_capabilities",
     "dominator_sets",
+    "encode_query_parameters",
     "exact_int64",
     "exact_text",
     "execute_script",
+    "experimental",
     "export_tables",
     "export_tables_async",
     "generator_table",
@@ -294,6 +355,7 @@ __all__ = [
     "immediate_post_dominators",
     "iter_script_result_json",
     "json_to_script_result",
+    "make_bound_query_request",
     "natural_loops",
     "optional",
     "optional_eq",

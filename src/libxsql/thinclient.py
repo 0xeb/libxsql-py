@@ -20,6 +20,7 @@ import importlib
 import inspect
 import ipaddress
 import json
+import math
 import queue
 import random
 import re
@@ -35,6 +36,8 @@ from urllib.parse import parse_qs, urlencode
 import anyio
 from anyio import from_thread, to_thread
 
+from ._statement_sql import collect_safe_prepared_statement
+from .bound_query import BOUND_QUERY_PROTOCOL, decode_query_parameters
 from .errors import ConfigurationError, ProtocolError
 from .script import (
     ScriptOptions,
@@ -173,6 +176,27 @@ class HttpResponse:
         )
 
 
+def _empty_mutable_headers() -> dict[str, str]:
+    return {}
+
+
+@dataclass(slots=True)
+class BufferedHttpResponse:
+    """Mutable buffered HTTP response passed to a recovery callback."""
+
+    status: int = 200
+    content_type: str = "application/json"
+    body: bytes = b""
+    headers: dict[str, str] = field(default_factory=_empty_mutable_headers)
+
+
+BufferedResponseRecovery = Callable[[ScriptResult, str, BufferedHttpResponse], bool]
+BufferedResponseRecoveryFactory = Callable[
+    [str, ScriptOptions, str, BufferedHttpResponse],
+    BufferedResponseRecovery | None,
+]
+
+
 @dataclass(slots=True)
 class HttpQueryServerConfig:
     """Configuration shared by :class:`HttpQueryApp` and its servers."""
@@ -207,6 +231,12 @@ class HttpQueryServerConfig:
     It may be synchronous or asynchronous. If it raises, ``/cancel`` answers
     502 naming the failure instead of claiming the whole chain was cancelled.
     """
+    bound_parameters: bool = False
+    """Opt in when ``query_handler`` forwards ``ScriptOptions.parameters``."""
+    expected_source: bool = False
+    """Opt in when ``query_handler`` validates ``ScriptOptions.expected_source``."""
+    prepare_buffered_response_recovery: BufferedResponseRecoveryFactory | None = None
+    """Optional buffered response recovery factory retaining ``ScriptResult`` on error."""
 
     def __post_init__(self) -> None:
         """Validate values that otherwise fail late inside an HTTP server."""
@@ -395,6 +425,8 @@ class _QueuedQuery:
     admitted: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
     result: str | None = None
+    headers: dict[str, str] = field(default_factory=_empty_mutable_headers)
+    recovered_response: HttpResponse | None = None
     error: BaseException | None = None
     error_status: int = 500
     cancelled: bool = False
@@ -613,6 +645,10 @@ class HttpQueryApp:
                 value = _merge_patch(value, patch)
             except Exception as exc:  # noqa: BLE001 - callback boundary
                 return _error_response(str(exc), status=500)
+        protocols: list[str] = []
+        if self.config.bound_parameters and self.config.query_handler is not None:
+            protocols.append(BOUND_QUERY_PROTOCOL)
+        value["query_protocols"] = protocols
         return HttpResponse.json(value)
 
     async def _cancel(self) -> HttpResponse:
@@ -643,15 +679,29 @@ class HttpQueryApp:
         )
         if self.config.query_handler is None and not stream:
             return _error_response("No query handler configured", status=503)
+        output_format = request.parameter("format", "json") or "json"
+        if output_format not in {"json", "jsonl", "text", "csv", "tsv"}:
+            return _error_response("Unsupported format", status=400)
         try:
-            sql, options = _decode_query(request)
+            sql, options = _decode_query(request, self.config, output_format)
+        except _BoundRequestRejectionError as rejection:
+            return _coded_error_response(
+                rejection.code,
+                rejection.message,
+                status=rejection.status,
+            )
         except (UnicodeDecodeError, ValueError, TypeError) as exc:
             return _error_response(str(exc), status=400)
         if not sql:
             return _error_response("Empty query", status=400)
-        output_format = request.parameter("format", "json") or "json"
-        if output_format not in {"json", "jsonl", "text", "csv", "tsv"}:
-            return _error_response("Unsupported format", status=400)
+        if options.parameters is not None:
+            stream = False
+            if options.continue_on_error:
+                return _coded_error_response(
+                    "invalid_query_request",
+                    "continue_on_error is not supported for bound queries",
+                    status=400,
+                )
         ndjson = stream_header == "ndjson"
         if stream and not (output_format == "json" or (output_format == "jsonl" and ndjson)):
             return _error_response(
@@ -747,9 +797,10 @@ class HttpQueryApp:
 
                         await to_thread.run_sync(execute)
                 except Exception as exc:  # noqa: BLE001 - executor boundary
+                    watchers.cancel_scope.cancel()
                     if not channel.started:
-                        watchers.cancel_scope.cancel()
                         return _error_response(str(exc), status=500)
+                    return None
                 finally:
                     watchers.cancel_scope.cancel()
         await channel.finish_stream(content_type)
@@ -764,19 +815,43 @@ class HttpQueryApp:
         handler = self.config.query_handler
         if handler is None:
             return _error_response("No query handler configured", status=503)
+        buffered = BufferedHttpResponse(status=200, content_type=_content_type(output_format))
+        recovery: BufferedResponseRecovery | None = None
+        retained_script = ScriptResult()
         with self._active_query_options(options) as active_options:
             try:
+                if self.config.prepare_buffered_response_recovery is not None:
+                    recovery = self.config.prepare_buffered_response_recovery(
+                        sql,
+                        active_options,
+                        output_format,
+                        buffered,
+                    )
                 outcome = await _invoke(handler, sql, active_options)
-                body = _render_query_output(
+                if isinstance(outcome, ScriptResult):
+                    retained_script = outcome
+                body = _render_buffered_outcome(
                     outcome,
                     output_format,
                     include_sql=active_options.include_sql,
+                    bound=active_options.parameters is not None,
                 )
             except Exception as exc:  # noqa: BLE001 - query callback boundary
+                if recovery is not None:
+                    with contextlib.suppress(Exception):
+                        if recovery(retained_script, str(exc), buffered):
+                            return HttpResponse(
+                                status=buffered.status,
+                                body=buffered.body,
+                                content_type=buffered.content_type,
+                                headers=dict(buffered.headers),
+                            )
                 return _error_response(str(exc), status=500)
-        return HttpResponse.text(
-            body,
+        return HttpResponse(
+            status=200,
+            body=body.encode("utf-8"),
             content_type=_content_type(output_format),
+            headers=dict(buffered.headers),
         )
 
     async def _queued_query(
@@ -812,11 +887,15 @@ class HttpQueryApp:
                 hint="Process queued commands or increase queue_admission_timeout",
             )
         await to_thread.run_sync(command.finished.wait)
+        if command.recovered_response is not None:
+            return command.recovered_response
         if command.error is not None:
             return _error_response(str(command.error), status=command.error_status)
-        return HttpResponse.text(
-            command.result or "",
+        return HttpResponse(
+            status=200,
+            body=(command.result or "").encode("utf-8"),
             content_type=_content_type(output_format),
+            headers=dict(command.headers),
         )
 
     def process_one_command(self) -> bool:
@@ -847,21 +926,52 @@ class HttpQueryApp:
         if handler is None:
             command.error = ConfigurationError("No query handler configured")
         else:
+            buffered = BufferedHttpResponse(
+                status=200,
+                content_type=_content_type(command.output_format),
+            )
+            recovery: BufferedResponseRecovery | None = None
+            retained_script = ScriptResult()
             with self._active_query_options(command.options) as active_options:
                 try:
+                    if self.config.prepare_buffered_response_recovery is not None:
+                        recovery = self.config.prepare_buffered_response_recovery(
+                            command.sql,
+                            active_options,
+                            command.output_format,
+                            buffered,
+                        )
                     outcome = handler(command.sql, active_options)
                     if inspect.isawaitable(outcome):
                         if inspect.iscoroutine(outcome):
                             outcome.close()
                         msg = "async query handlers are incompatible with use_queue"
                         raise ConfigurationError(msg)  # noqa: TRY301
-                    command.result = _render_query_output(
+                    if isinstance(outcome, ScriptResult):
+                        retained_script = outcome
+                    command.result = _render_buffered_outcome(
                         outcome,
                         command.output_format,
                         include_sql=active_options.include_sql,
+                        bound=active_options.parameters is not None,
                     )
+                    command.headers = dict(buffered.headers)
                 except BaseException as exc:  # noqa: BLE001 - cross-thread handoff
-                    command.error = exc
+                    recovered = False
+                    if recovery is not None and isinstance(exc, Exception):
+                        try:
+                            recovered = bool(recovery(retained_script, str(exc), buffered))
+                        except Exception:  # noqa: BLE001 - fallback to generic 500
+                            recovered = False
+                    if recovered:
+                        command.recovered_response = HttpResponse(
+                            status=buffered.status,
+                            body=buffered.body,
+                            content_type=buffered.content_type,
+                            headers=dict(buffered.headers),
+                        )
+                    else:
+                        command.error = exc
         with command.state_lock:
             command.completed = True
         command.finished.set()
@@ -1397,8 +1507,58 @@ async def _coerce_response(value: object) -> HttpResponse:
     return HttpResponse.json(value)
 
 
-def _decode_query(request: HttpRequest) -> tuple[str, ScriptOptions]:
-    sql, options = _decode_query_body(request)
+class _BoundRequestRejectionError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _coded_error_response(code: str, message: str, *, status: int) -> HttpResponse:
+    return HttpResponse.json(
+        {"success": False, "code": code, "error": message},
+        status=status,
+    )
+
+
+def _render_buffered_outcome(
+    outcome: object,
+    output_format: str,
+    *,
+    include_sql: bool,
+    bound: bool,
+) -> str:
+    if bound and isinstance(outcome, ScriptResult):
+        finite = math.isfinite(outcome.elapsed_ms_total) and all(
+            math.isfinite(stmt.elapsed_ms) for stmt in outcome.results
+        )
+        if not finite:
+            msg = "Bound query result has non-finite elapsed time"
+            raise ValueError(msg)
+    body = _render_query_output(outcome, output_format, include_sql=include_sql)
+    if bound:
+        if not body.endswith("}"):
+            msg = "Bound query formatter produced invalid JSON envelope"
+            raise ValueError(msg)
+        body = f'{body[:-1]},"request_protocol":"{BOUND_QUERY_PROTOCOL}"}}'
+    return body
+
+
+def _require_valid_utf8(text: str) -> None:
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        msg = "bound request requires valid UTF-8"
+        raise ValueError(msg) from exc
+
+
+def _decode_query(
+    request: HttpRequest,
+    config: HttpQueryServerConfig | None = None,
+    output_format: str = "json",
+) -> tuple[str, ScriptOptions]:
+    sql, options = _decode_query_body(request, config or HttpQueryServerConfig(), output_format)
     timeout_ms = _timeout_header(request.headers.get("x-xsql-timeout"))
     if timeout_ms is not None:
         options = replace(options, timeout_ms=timeout_ms)
@@ -1424,7 +1584,16 @@ def _timeout_header(value: str | None) -> int | None:
     return milliseconds if not negative or milliseconds == 0 else None
 
 
-def _decode_query_body(request: HttpRequest) -> tuple[str, ScriptOptions]:
+_BOUND_QUERY_ALLOWED_KEYS = frozenset(
+    {"protocol", "sql", "params", "expected_source", "include_sql", "continue_on_error"}
+)
+
+
+def _decode_query_body(  # noqa: C901, PLR0912 - bound protocol validation
+    request: HttpRequest,
+    config: HttpQueryServerConfig,
+    output_format: str,
+) -> tuple[str, ScriptOptions]:
     options = ScriptOptions(
         continue_on_error=_flag(request.parameter("continue_on_error")),
         include_sql=_flag(request.parameter("include_sql")),
@@ -1452,9 +1621,67 @@ def _decode_query_body(request: HttpRequest) -> tuple[str, ScriptOptions]:
             msg = 'JSON request body must be an object with a string "sql"'
             raise ValueError(msg)
         return text, options
+    parameters = None
+    expected_source: str | None = None
+    if "params" in value or "protocol" in value or "expected_source" in value:
+        if value.get("protocol") != BOUND_QUERY_PROTOCOL or "params" not in value:
+            raise _BoundRequestRejectionError(
+                400,
+                "invalid_query_request",
+                "Require supported protocol and params",
+            )
+        if any(key not in _BOUND_QUERY_ALLOWED_KEYS for key in value):
+            raise _BoundRequestRejectionError(
+                400,
+                "invalid_query_request",
+                "Unknown bound-query request field",
+            )
+        if not config.bound_parameters or config.query_handler is None:
+            raise _BoundRequestRejectionError(
+                422,
+                "binding_not_supported",
+                "Executor does not support bound queries",
+            )
+        if output_format != "json" or "x-xsql-stream" in request.headers:
+            raise _BoundRequestRejectionError(
+                400,
+                "invalid_query_request",
+                "Bound queries require buffered JSON",
+            )
+        try:
+            _require_valid_utf8(sql)
+            collect_safe_prepared_statement(sql)
+            parameters = decode_query_parameters(value["params"])
+        except ValueError as exc:
+            raise _BoundRequestRejectionError(400, "invalid_query_request", str(exc)) from exc
+        if "expected_source" in value:
+            if not config.expected_source:
+                raise _BoundRequestRejectionError(
+                    422,
+                    "context_not_supported",
+                    "Executor does not support expected source context",
+                )
+            src = value["expected_source"]
+            if not isinstance(src, str) or not src:
+                raise _BoundRequestRejectionError(
+                    400,
+                    "invalid_query_request",
+                    "Expected source must be a nonempty opaque string",
+                )
+            try:
+                _require_valid_utf8(src)
+            except ValueError as exc:
+                raise _BoundRequestRejectionError(
+                    400,
+                    "invalid_query_request",
+                    str(exc),
+                ) from exc
+            expected_source = src
     options = ScriptOptions(
         continue_on_error=options.continue_on_error or _flag(value.get("continue_on_error")),
         include_sql=options.include_sql or _flag(value.get("include_sql")),
+        parameters=parameters,
+        expected_source=expected_source,
     )
     return sql, options
 

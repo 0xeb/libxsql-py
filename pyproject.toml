@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "libxsql"
-version = "0.0.3"
+version = "0.0.4"
 description = "Pythonic SQLite virtual tables, query execution, and transport utilities"
 readme = "README.md"
 requires-python = ">=3.11"

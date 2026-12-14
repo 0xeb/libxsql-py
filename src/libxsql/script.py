@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 import apsw
 from anyio import to_thread
 
+from ._statement_sql import collect_safe_prepared_statement, split_sql_statements
 from .errors import (
     FullScanError,
     LibxsqlError,
@@ -27,12 +28,17 @@ from .errors import (
     QueryCancelledError,
     QueryTimeoutError,
 )
+from .statement_extensions import (
+    EMPTY_STATEMENT_EXTENSIONS,
+    StatementExtensions,
+    freeze_statement_extensions,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
 
     from .connection import AsyncConnection, AsyncCursor, Connection
-    from .types import SQLiteRow, SQLiteValue
+    from .types import QueryResult, SQLiteRow, SQLiteValue
 
 _TABLE_INFO_COLUMN_COUNT = 6
 
@@ -46,6 +52,8 @@ class ScriptOptions:
     timeout_ms: int = 0
     partial_on_timeout: bool = True
     should_cancel: Callable[[], bool] | None = None
+    parameters: tuple[SQLiteValue, ...] | None = None
+    expected_source: str | None = None
 
     def __post_init__(self) -> None:
         """Validate option bounds."""
@@ -69,6 +77,12 @@ class StatementResult:
     timed_out: bool = False
     partial: bool = False
     warnings: tuple[str, ...] = ()
+    extensions: StatementExtensions = EMPTY_STATEMENT_EXTENSIONS
+
+    def __post_init__(self) -> None:
+        """Ensure statement extensions are deeply immutable and hashable."""
+        if not self.extensions.is_frozen:
+            object.__setattr__(self, "extensions", freeze_statement_extensions(self.extensions))
 
     def is_null_cell(self, row_index: int, column_index: int) -> bool:
         """Whether an in-range cell is SQL NULL."""
@@ -129,7 +143,7 @@ class _ColumnInfo:
     declared_type: str
     not_null: bool
     default_value: str | None
-    primary_key: bool
+    primary_key: int
 
 
 def quote_identifier(identifier: str) -> str:
@@ -142,18 +156,7 @@ def quote_identifier(identifier: str) -> str:
 
 def collect_statements(script: str) -> list[str]:
     """Split SQL using SQLite's own complete-statement parser."""
-    statements: list[str] = []
-    current: list[str] = []
-    for character in script:
-        current.append(character)
-        candidate = "".join(current)
-        if apsw.complete(candidate):
-            if trimmed := candidate.strip():
-                statements.append(trimmed)
-            current.clear()
-    if tail := "".join(current).strip():
-        statements.append(tail)
-    return statements
+    return split_sql_statements(script)
 
 
 split_script = collect_statements
@@ -230,6 +233,96 @@ def _partial_statement_result(
     )
 
 
+def _prepare_script_statements(
+    script: str,
+    options: ScriptOptions,
+) -> list[str] | ScriptResult:
+    if options.parameters is not None:
+        try:
+            single = collect_safe_prepared_statement(script)
+        except ValueError as exc:
+            return ScriptResult(success=False, parse_error=str(exc))
+        if options.continue_on_error:
+            return ScriptResult(
+                success=False,
+                parse_error="Bound queries require exactly one statement and fail-fast execution",
+            )
+        return [single]
+    return collect_statements(script)
+
+
+def _call_query(
+    connection: Connection,
+    statement: str,
+    options: ScriptOptions,
+) -> QueryResult:
+    timeout = options.timeout_ms / 1_000 if options.timeout_ms else None
+    params = options.parameters
+    if options.should_cancel is None:
+        if params is None:
+            return connection.query(
+                statement,
+                timeout=timeout,
+                partial_on_timeout=options.partial_on_timeout,
+            )
+        return connection.query(
+            statement,
+            params,
+            timeout=timeout,
+            partial_on_timeout=options.partial_on_timeout,
+        )
+    if params is None:
+        return connection.query(
+            statement,
+            timeout=timeout,
+            should_cancel=options.should_cancel,
+            partial_on_timeout=options.partial_on_timeout,
+        )
+    return connection.query(
+        statement,
+        params,
+        timeout=timeout,
+        should_cancel=options.should_cancel,
+        partial_on_timeout=options.partial_on_timeout,
+    )
+
+
+async def _call_query_async(
+    connection: AsyncConnection,
+    statement: str,
+    options: ScriptOptions,
+) -> QueryResult:
+    timeout = options.timeout_ms / 1_000 if options.timeout_ms else None
+    params = options.parameters
+    if options.should_cancel is None:
+        if params is None:
+            return await connection.query(
+                statement,
+                timeout=timeout,
+                partial_on_timeout=options.partial_on_timeout,
+            )
+        return await connection.query(
+            statement,
+            params,
+            timeout=timeout,
+            partial_on_timeout=options.partial_on_timeout,
+        )
+    if params is None:
+        return await connection.query(
+            statement,
+            timeout=timeout,
+            should_cancel=options.should_cancel,
+            partial_on_timeout=options.partial_on_timeout,
+        )
+    return await connection.query(
+        statement,
+        params,
+        timeout=timeout,
+        should_cancel=options.should_cancel,
+        partial_on_timeout=options.partial_on_timeout,
+    )
+
+
 def run_database_script(
     connection: Connection,
     script: str,
@@ -237,7 +330,10 @@ def run_database_script(
 ) -> ScriptResult:
     """Execute a script against a synchronous connection."""
     effective_options = _sticky_script_options(options or ScriptOptions())
-    statements = collect_statements(script)
+    prepared = _prepare_script_statements(script, effective_options)
+    if isinstance(prepared, ScriptResult):
+        return prepared
+    statements = prepared
     results: list[StatementResult] = []
     first_error: int | None = None
     for statement_index, statement in enumerate(statements):
@@ -250,20 +346,7 @@ def run_database_script(
             first_error = statement_index
             break
         try:
-            timeout = effective_options.timeout_ms / 1_000 if effective_options.timeout_ms else None
-            if effective_options.should_cancel is None:
-                query_result = connection.query(
-                    statement,
-                    timeout=timeout,
-                    partial_on_timeout=effective_options.partial_on_timeout,
-                )
-            else:
-                query_result = connection.query(
-                    statement,
-                    timeout=timeout,
-                    should_cancel=effective_options.should_cancel,
-                    partial_on_timeout=effective_options.partial_on_timeout,
-                )
+            query_result = _call_query(connection, statement, effective_options)
             result = StatementResult(
                 statement_index=statement_index,
                 success=True,
@@ -305,7 +388,10 @@ async def run_database_script_async(
 ) -> ScriptResult:
     """Execute a script against an asynchronous connection."""
     effective_options = _sticky_script_options(options or ScriptOptions())
-    statements = collect_statements(script)
+    prepared = _prepare_script_statements(script, effective_options)
+    if isinstance(prepared, ScriptResult):
+        return prepared
+    statements = prepared
     results: list[StatementResult] = []
     first_error: int | None = None
     for statement_index, statement in enumerate(statements):
@@ -318,20 +404,7 @@ async def run_database_script_async(
             first_error = statement_index
             break
         try:
-            timeout = effective_options.timeout_ms / 1_000 if effective_options.timeout_ms else None
-            if effective_options.should_cancel is None:
-                query_result = await connection.query(
-                    statement,
-                    timeout=timeout,
-                    partial_on_timeout=effective_options.partial_on_timeout,
-                )
-            else:
-                query_result = await connection.query(
-                    statement,
-                    timeout=timeout,
-                    should_cancel=effective_options.should_cancel,
-                    partial_on_timeout=effective_options.partial_on_timeout,
-                )
+            query_result = await _call_query_async(connection, statement, effective_options)
             result = StatementResult(
                 statement_index=statement_index,
                 success=True,
@@ -561,7 +634,7 @@ def _columns_from_rows(rows: Iterable[SQLiteRow]) -> tuple[_ColumnInfo, ...]:
             declared_type="" if row[2] is None else str(row[2]),
             not_null=bool(row[3]),
             default_value=None if row[4] is None else str(row[4]),
-            primary_key=bool(row[5]),
+            primary_key=int(row[5]) if isinstance(row[5], int) else int(bool(row[5])),
         )
         for row in rows
         if len(row) >= _TABLE_INFO_COLUMN_COUNT
@@ -570,6 +643,32 @@ def _columns_from_rows(rows: Iterable[SQLiteRow]) -> tuple[_ColumnInfo, ...]:
 
 def _export_footer(options: ExportOptions) -> tuple[str, ...]:
     return ("COMMIT;\n",) if options.wrap_transaction else ()
+
+
+def _render_export_schema(quoted_name: str, columns: tuple[_ColumnInfo, ...]) -> list[str]:
+    pk_cols = sorted(
+        (col for col in columns if col.primary_key > 0),
+        key=lambda c: c.primary_key,
+    )
+    composite_pk = len(pk_cols) > 1
+    chunks = [f"CREATE TABLE {quoted_name} (\n"]
+    for index, column in enumerate(columns):
+        definition = f"    {quote_identifier(column.name)}"
+        if column.declared_type:
+            definition += f" {column.declared_type}"
+        if column.primary_key > 0 and not composite_pk:
+            definition += " PRIMARY KEY"
+        if column.not_null:
+            definition += " NOT NULL"
+        if column.default_value is not None:
+            definition += f" DEFAULT {column.default_value}"
+        definition += "," if (index + 1 < len(columns) or composite_pk) else ""
+        chunks.append(definition + "\n")
+    if composite_pk:
+        pk_list = ", ".join(quote_identifier(col.name) for col in pk_cols)
+        chunks.append(f"    PRIMARY KEY ({pk_list})\n")
+    chunks.extend((");\n", "\n"))
+    return chunks
 
 
 def _render_export_table(
@@ -583,20 +682,7 @@ def _render_export_table(
     if options.include_drop:
         chunks.append(f"DROP TABLE IF EXISTS {quoted_name};\n")
     if options.include_schema:
-        chunks.append(f"CREATE TABLE {quoted_name} (\n")
-        for index, column in enumerate(columns):
-            definition = f"    {quote_identifier(column.name)}"
-            if column.declared_type:
-                definition += f" {column.declared_type}"
-            if column.primary_key:
-                definition += " PRIMARY KEY"
-            if column.not_null:
-                definition += " NOT NULL"
-            if column.default_value is not None:
-                definition += f" DEFAULT {column.default_value}"
-            definition += "," if index + 1 < len(columns) else ""
-            chunks.append(definition + "\n")
-        chunks.extend((");\n", "\n"))
+        chunks.extend(_render_export_schema(quoted_name, columns))
     row_count = 0
     if options.include_data:
         for row in rows:
@@ -655,7 +741,10 @@ def run_script_with_executor(
 ) -> ScriptResult:
     """Execute split statements with a caller-provided result function."""
     options = _sticky_script_options(options)
-    statements = collect_statements(script)
+    prepared = _prepare_script_statements(script, options)
+    if isinstance(prepared, ScriptResult):
+        return prepared
+    statements = prepared
     results: list[StatementResult] = []
     first_error: int | None = None
     for statement_index, statement in enumerate(statements):
@@ -676,6 +765,7 @@ def run_script_with_executor(
             timed_out=candidate.timed_out,
             partial=candidate.partial,
             warnings=candidate.warnings,
+            extensions=candidate.extensions,
         )
         results.append(result)
         if not result.success:
@@ -749,6 +839,8 @@ def _statement_object(
         output["partial"] = True
     if statement.warnings:
         output["warnings"] = list(statement.warnings)
+    if not statement.extensions.is_empty:
+        output["extensions"] = statement.extensions.value()
     return output
 
 
@@ -1015,6 +1107,13 @@ def stream_database_script_json(  # noqa: C901, PLR0912, PLR0915
     disconnected consumer without buffering the remaining result.
     """
     options = _sticky_script_options(options)
+    if options.parameters is not None:
+        rejected = ScriptResult(
+            success=False,
+            parse_error="Bound queries require buffered JSON execution",
+        )
+        _StreamWriter(write).emit(script_result_to_json(rejected))
+        return
     statements = collect_statements(script)
     sink = _StreamWriter(write)
     sink.emit(f'{{"statement_count":{len(statements)},"results":[')
@@ -1155,6 +1254,13 @@ async def stream_database_script_json_async(  # noqa: C901, PLR0912, PLR0915
     natural backpressure under both asyncio and Trio.
     """
     options = _sticky_script_options(options)
+    if options.parameters is not None:
+        rejected = ScriptResult(
+            success=False,
+            parse_error="Bound queries require buffered JSON execution",
+        )
+        await _AsyncStreamWriter(write).emit_async(script_result_to_json(rejected))
+        return
     statements = collect_statements(script)
     sink = _AsyncStreamWriter(write)
     await sink.emit_async(f'{{"statement_count":{len(statements)},"results":[')
@@ -1295,6 +1401,13 @@ def stream_database_script_ndjson(  # noqa: C901, PLR0912, PLR0915 - streaming s
 ) -> None:
     """Execute and stream one bounded-memory NDJSON record at a time."""
     options = _sticky_script_options(options)
+    if options.parameters is not None:
+        rejected = ScriptResult(
+            success=False,
+            parse_error="Bound queries require buffered JSON execution",
+        )
+        _StreamWriter(write).emit(script_result_to_jsonl(rejected))
+        return
     statements = collect_statements(script)
     sink = _StreamWriter(write)
 
@@ -1404,6 +1517,13 @@ async def stream_database_script_ndjson_async(  # noqa: C901, PLR0912, PLR0915
 ) -> None:
     """Asynchronously stream bounded-memory NDJSON with sink backpressure."""
     options = _sticky_script_options(options)
+    if options.parameters is not None:
+        rejected = ScriptResult(
+            success=False,
+            parse_error="Bound queries require buffered JSON execution",
+        )
+        await _AsyncStreamWriter(write).emit_async(script_result_to_jsonl(rejected))
+        return
     statements = collect_statements(script)
     sink = _AsyncStreamWriter(write)
 
@@ -1536,6 +1656,21 @@ def stream_script_result_json(
         write(chunk)
 
 
+def _parse_statement_extensions(raw_statement: dict[str, object]) -> StatementExtensions | None:
+    extensions = StatementExtensions()
+    if "extensions" not in raw_statement:
+        return extensions
+    raw_extensions = raw_statement["extensions"]
+    if not isinstance(raw_extensions, dict):
+        return None
+    for ext_name, ext_val in cast("dict[str, object]", raw_extensions).items():
+        try:
+            extensions.set(ext_name, ext_val)
+        except ValueError:
+            return None
+    return extensions
+
+
 def json_to_script_result(payload: str | bytes | bytearray) -> ScriptResult:
     """Parse a tolerant canonical JSON envelope."""
     failure = ScriptResult(
@@ -1576,6 +1711,12 @@ def json_to_script_result(payload: str | bytes | bytearray) -> ScriptResult:
                 if isinstance(raw_warnings, list)
                 else ()
             )
+            extensions = _parse_statement_extensions(raw_statement)
+            if extensions is None:
+                return ScriptResult(
+                    success=False,
+                    parse_error="json_to_script_result: invalid statement extensions",
+                )
             results.append(
                 StatementResult(
                     statement_index=_as_int(raw_statement.get("statement_index"), 0),
@@ -1593,6 +1734,7 @@ def json_to_script_result(payload: str | bytes | bytearray) -> ScriptResult:
                     timed_out=bool(raw_statement.get("timed_out", False)),
                     partial=bool(raw_statement.get("partial", False)),
                     warnings=warnings,
+                    extensions=extensions,
                 )
             )
     parse_error = str(root.get("parse_error", ""))
